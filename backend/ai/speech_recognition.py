@@ -120,6 +120,60 @@ def preprocess_audio(input_path: str) -> str:
     return input_path
 
 
+def _get_groq_api_key() -> str | None:
+    """Retrieve Groq API key from environment variable or app settings."""
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        from backend.config import get_settings
+        settings = get_settings()
+        if getattr(settings, "groq_api_key", None):
+            return settings.groq_api_key.strip()
+    except Exception:
+        pass
+    return None
+
+
+def transcribe_with_groq(audio_path: str, model_name: str = "whisper-large-v3-turbo") -> dict | None:
+    """Attempt speech transcription using Groq Cloud API (whisper-large-v3-turbo).
+    Returns a result dictionary on success, or None to fall back to local Faster-Whisper.
+    """
+    api_key = _get_groq_api_key()
+    if not api_key:
+        return None
+
+    if not audio_path or not os.path.exists(audio_path) or os.path.getsize(audio_path) == 0:
+        return None
+
+    try:
+        from groq import Groq
+        client = Groq(api_key=api_key)
+        filename = os.path.basename(audio_path)
+        logger.info("transcribe_with_groq: dispatching %s to Groq (%s)", filename, model_name)
+        with open(audio_path, "rb") as f:
+            audio_bytes = f.read()
+
+        transcription = client.audio.transcriptions.create(
+            file=(filename, audio_bytes),
+            model=model_name,
+            language="en",
+            response_format="json",
+            temperature=0.0,
+        )
+        text = getattr(transcription, "text", "").strip() if transcription else ""
+        logger.info("transcribe_with_groq: completed successfully (%d chars)", len(text))
+        return {
+            "audio_path": audio_path,
+            "transcript": text,
+            "message": f"Transcription completed using Groq Cloud ({model_name})",
+            "success": True,
+        }
+    except Exception as exc:
+        logger.warning("Groq API error (%s: %s). Falling back to local Faster-Whisper.", type(exc).__name__, exc)
+        return None
+
+
 def transcribe_audio(audio_path: str, preprocess: bool = True) -> dict:
     if not audio_path or not os.path.exists(audio_path):
         logger.error("transcribe_audio: file not found: %s", audio_path)
@@ -131,11 +185,18 @@ def transcribe_audio(audio_path: str, preprocess: bool = True) -> dict:
         }
     file_size = os.path.getsize(audio_path)
     logger.info("transcribe_audio: %s (%d bytes, preprocess=%s)", audio_path, file_size, preprocess)
+
+    # 1. Primary: Groq Cloud API (whisper-large-v3-turbo)
+    groq_res = transcribe_with_groq(audio_path, model_name="whisper-large-v3-turbo")
+    if groq_res and groq_res.get("success"):
+        return groq_res
+
+    # 2. Local Fallback: Faster-Whisper on CPU
     try:
         process_path = preprocess_audio(audio_path) if preprocess else audio_path
 
         model = _load_model()
-        logger.info("transcribe_audio: calling Whisper on %s", process_path)
+        logger.info("transcribe_audio: calling local Faster-Whisper on %s", process_path)
         segments, _info = model.transcribe(process_path, language="en", beam_size=5)
         transcript = "".join(seg.text for seg in segments).strip()
         logger.info("transcribe_audio: Whisper returned %d chars", len(transcript))
@@ -171,9 +232,7 @@ def transcribe_audio(audio_path: str, preprocess: bool = True) -> dict:
 
 def transcribe_chunk(audio_path: str) -> dict:
     """Transcribe a short audio chunk (15-30 seconds) incrementally.
-
-    Uses beam_size=1 for faster inference on CPU. Designed for
-    real-time chunk processing during live GD sessions.
+    Uses Groq whisper-large-v3-turbo first; falls back to local beam_size=1 Faster-Whisper.
     """
     if not audio_path or not os.path.exists(audio_path):
         logger.error("transcribe_chunk: file not found: %s", audio_path)
@@ -185,6 +244,13 @@ def transcribe_chunk(audio_path: str) -> dict:
         }
     file_size = os.path.getsize(audio_path)
     logger.info("transcribe_chunk: %s (%d bytes)", audio_path, file_size)
+
+    # 1. Primary: Groq Cloud API
+    groq_res = transcribe_with_groq(audio_path, model_name="whisper-large-v3-turbo")
+    if groq_res and groq_res.get("success"):
+        return groq_res
+
+    # 2. Local Fallback: Faster-Whisper
     try:
         process_path = preprocess_audio(audio_path)
 
@@ -218,9 +284,8 @@ def transcribe_chunk(audio_path: str) -> dict:
 
 
 def transcribe_chunk_slice(audio_path: str, start_time: float) -> dict:
-    """Slice audio starting from start_time (seconds) and transcribe it using beam_size=1.
-
-    This enables rapid progressive transcription by only transcribing the newly recorded portion.
+    """Slice audio starting from start_time (seconds) and transcribe it.
+    Uses Groq Cloud API first, falling back to local Faster-Whisper beam_size=1.
     """
     if not audio_path or not os.path.exists(audio_path):
         logger.error("transcribe_chunk_slice: file not found: %s", audio_path)
@@ -262,6 +327,17 @@ def transcribe_chunk_slice(audio_path: str, start_time: float) -> dict:
                     "message": "Empty slice or slicing failed.",
                 }
 
+        # 1. Primary: Groq Cloud API
+        groq_res = transcribe_with_groq(slice_path, model_name="whisper-large-v3-turbo")
+        if groq_res and groq_res.get("success"):
+            if slice_path != audio_path:
+                try:
+                    os.remove(slice_path)
+                except Exception:
+                    pass
+            return groq_res
+
+        # 2. Local Fallback: Faster-Whisper
         model = _load_model()
         logger.info("transcribe_chunk_slice: calling Whisper on %s", slice_path)
         segments, _info = model.transcribe(
@@ -288,12 +364,12 @@ def transcribe_chunk_slice(audio_path: str, start_time: float) -> dict:
                 os.remove(slice_path)
             except Exception:
                 pass
-        
+
         return {
             "audio_path": audio_path,
             "transcript": "",
             "success": False,
-            "error": f"Transcription error: {exc}",
+            "error": str(exc),
         }
 
 

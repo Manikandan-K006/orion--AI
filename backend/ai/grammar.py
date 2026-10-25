@@ -1,5 +1,32 @@
+import logging
 import re
 from typing import Any
+
+logger = logging.getLogger("speaksense.grammar")
+
+_LANGUAGE_TOOL = None
+
+
+def _get_language_tool():
+    """Lazy load language_tool_python LanguageTool instance with fallback.
+    Tries local Java server first, then free public LanguageTool API, then regex rules.
+    """
+    global _LANGUAGE_TOOL
+    if _LANGUAGE_TOOL is None:
+        try:
+            import language_tool_python
+            try:
+                _LANGUAGE_TOOL = language_tool_python.LanguageTool("en-US")
+                logger.info("Local LanguageTool initialized successfully.")
+            except Exception as local_exc:
+                logger.info("Local Java not detected for LanguageTool (%s); connecting to public API.", local_exc)
+                _LANGUAGE_TOOL = language_tool_python.LanguageTool("en-US", remote_server="https://api.languagetool.org")
+                logger.info("LanguageTool connected via public API.")
+        except Exception as exc:
+            logger.warning("language_tool_python initialization skipped (%s). Using regex grammar rules.", exc)
+            return None
+    return _LANGUAGE_TOOL
+
 
 def analyze_grammar(transcript: str) -> dict[str, Any]:
     text = transcript.strip()
@@ -14,7 +41,38 @@ def analyze_grammar(transcript: str) -> dict[str, Any]:
     words = text.split()
     total_words = len(words)
     sentence_count = max(1, len(re.findall(r"[.!?]", text)))
-    
+
+    # 1. Primary: language_tool_python
+    tool = _get_language_tool()
+    if tool is not None:
+        try:
+            matches = tool.check(text)
+            lt_corrections = []
+            for m in matches[:10]:
+                suggestions = f" -> suggestion: '{', '.join(m.replacements[:2])}'" if m.replacements else ""
+                lt_corrections.append(f"{m.message}{suggestions}")
+
+            error_count = len(matches)
+            error_density = (error_count / max(1, total_words)) * 100
+            accuracy = max(20.0, min(100.0, 98.0 - error_density * 4.5))
+
+            if error_count == 0:
+                message = "Excellent grammatical accuracy with structured sentences."
+            elif error_count <= 2:
+                message = "Good sentence structure with minimal grammatical errors."
+            else:
+                message = f"Found {error_count} grammatical issues. Review subject-verb agreement and phrasing."
+
+            return {
+                "score": float(round(accuracy, 1)),
+                "issues": error_count,
+                "corrections": lt_corrections,
+                "message": message,
+            }
+        except Exception as exc:
+            logger.warning("LanguageTool check failed (%s). Falling back to regex grammar rules.", exc)
+
+    # 2. Local Fallback: Regex heuristics
     corrections = []
     
     # 1. Repeated words ("the the", "is is")

@@ -9,7 +9,27 @@ domain concept mapping, and argument structure analysis.
 
 import re
 import math
+import logging
 from typing import Any
+
+logger = logging.getLogger("speaksense.relevance")
+
+_SENTENCE_MODEL = None
+
+
+def _get_sentence_model():
+    """Lazy load all-MiniLM-L6-v2 model for dense semantic embedding comparison."""
+    global _SENTENCE_MODEL
+    if _SENTENCE_MODEL is None:
+        try:
+            from sentence_transformers import SentenceTransformer
+            logger.info("Loading sentence-transformers all-MiniLM-L6-v2 model...")
+            _SENTENCE_MODEL = SentenceTransformer("all-MiniLM-L6-v2")
+            logger.info("Loaded sentence-transformers all-MiniLM-L6-v2 successfully.")
+        except Exception as exc:
+            logger.warning("sentence-transformers not available (%s). Using TF-IDF fallback.", exc)
+            return None
+    return _SENTENCE_MODEL
 
 STOP_WORDS = frozenset({
     "the", "is", "at", "which", "on", "a", "an", "and", "or", "in", "of", "to",
@@ -144,7 +164,20 @@ def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
             "classification": "partially_relevant",
         }
 
-    semantic_sim = _tfidf_cosine(text, topic_text)
+    # 1. Semantic Embedding Analysis (all-MiniLM-L6-v2)
+    model = _get_sentence_model()
+    if model is not None:
+        try:
+            from sentence_transformers import util
+            topic_emb = model.encode(topic_text, convert_to_tensor=True)
+            text_emb = model.encode(text, convert_to_tensor=True)
+            cos_sim = float(util.cos_sim(topic_emb, text_emb)[0][0])
+            semantic_sim = max(0.0, min(1.0, cos_sim))
+        except Exception as exc:
+            logger.warning("Embedding cosine similarity failed: %s. Using TF-IDF.", exc)
+            semantic_sim = _tfidf_cosine(text, topic_text)
+    else:
+        semantic_sim = _tfidf_cosine(text, topic_text)
 
     sentences = [s.strip() for s in re.split(r'[.!?]+', text) if len(s.strip()) > 5]
     topic_words = _tokenize(topic_text)
@@ -152,13 +185,33 @@ def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
     relevant_sentences: list[str] = []
     irrelevant_sentences: list[str] = []
 
-    for s in sentences:
-        s_words = set(_tokenize(s))
-        topic_overlap = len(s_words.intersection(set(topic_words)))
-        if topic_overlap >= 2:
-            relevant_sentences.append(s)
-        else:
-            irrelevant_sentences.append(s)
+    # 2. Sentence-level alignment (dense semantic match if model available, else token overlap)
+    if model is not None and sentences:
+        try:
+            from sentence_transformers import util
+            sent_embs = model.encode(sentences, convert_to_tensor=True)
+            sims = util.cos_sim(topic_emb, sent_embs)[0]
+            for s, sim in zip(sentences, sims):
+                if float(sim) >= 0.32:
+                    relevant_sentences.append(s)
+                else:
+                    irrelevant_sentences.append(s)
+        except Exception:
+            for s in sentences:
+                s_words = set(_tokenize(s))
+                topic_overlap = len(s_words.intersection(set(topic_words)))
+                if topic_overlap >= 2:
+                    relevant_sentences.append(s)
+                else:
+                    irrelevant_sentences.append(s)
+    else:
+        for s in sentences:
+            s_words = set(_tokenize(s))
+            topic_overlap = len(s_words.intersection(set(topic_words)))
+            if topic_overlap >= 2:
+                relevant_sentences.append(s)
+            else:
+                irrelevant_sentences.append(s)
 
     sentence_relevance = (len(relevant_sentences) / max(1, len(sentences))) * 100.0
 
@@ -178,10 +231,12 @@ def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
 
     domain_score = _domain_concept_score(all_words, topic_text)
 
+    # Dense semantic embedding score (0..100)
+    semantic_score = semantic_sim * 100.0
     relevance_score = (
-        semantic_sim * 30
-        + sentence_relevance * 0.30 * 100 / 100
-        + reasoning_quality * 0.20
+        semantic_score * 0.40
+        + sentence_relevance * 0.25
+        + reasoning_quality * 0.15
         + vocab_diversity_score * 0.10
         + domain_score * 0.10
     )

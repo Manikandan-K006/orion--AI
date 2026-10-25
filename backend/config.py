@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     sendgrid_api_key: str = ""
     sendgrid_from_email: str = "noreply@mzorator.com"
     frontend_url: str = "https://orion-ai-gamma.vercel.app"
+    groq_api_key: str = ""
 
     upload_dir: str = "uploads"
     report_dir: str = "reports"
@@ -59,6 +60,7 @@ class Settings(BaseSettings):
         self.mysql_user = env_os.get("DB_USER", env_file.get("DB_USER", self.mysql_user))
         self.mysql_password = env_os.get("DB_PASSWORD", env_file.get("DB_PASSWORD", self.mysql_password))
         self.mysql_database = env_os.get("DB_NAME", env_file.get("DB_NAME", self.mysql_database))
+        self.groq_api_key = env_os.get("GROQ_API_KEY", env_file.get("GROQ_API_KEY", self.groq_api_key))
 
     @property
     def ssl_enabled(self) -> bool:
