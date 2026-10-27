@@ -28,6 +28,17 @@ def _warm_pool_and_models():
     except Exception as exc:
         logger.warning("DB pool warm-up skipped: %s", exc)
 
+    def _prewarm_ai():
+        try:
+            from backend.ai.topic_relevance import _get_sentence_model
+            _get_sentence_model()
+            logger.info("AI sentence-transformers model pre-warmed and ready.")
+        except Exception as exc:
+            logger.warning("AI model pre-warm skipped: %s", exc)
+
+    import threading
+    threading.Thread(target=_prewarm_ai, daemon=True).start()
+
 
 class IPFilterMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):

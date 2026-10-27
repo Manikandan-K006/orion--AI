@@ -1,5 +1,9 @@
 import re
+import time
 from typing import Any
+
+_RECENT_TRANSCRIPTS: list[str] = []
+_RECENT_TRANSCRIPTS_UPDATED: float = 0.0
 
 
 def calculate_copy_ratio(text: str, other_texts: list[str]) -> float:
@@ -102,49 +106,58 @@ def analyze_content_and_repetition(transcript: str, topic: str = "") -> dict[str
             ],
         }
 
-    other_transcripts = []
-    try:
-        from backend.database.db import get_connection, _return
-        conn = get_connection()
-        cursor = conn.cursor(dictionary=True)
-        cursor.execute("SELECT transcript FROM gd_live_evaluations WHERE evaluated_at >= NOW() - INTERVAL 4 HOUR")
-        for row in cursor.fetchall():
-            t = row.get("transcript", "").strip()
-            if t and t.lower() != text.lower():
-                other_transcripts.append(t)
-        cursor.close()
-        _return(conn)
-    except Exception:
-        pass
+    global _RECENT_TRANSCRIPTS, _RECENT_TRANSCRIPTS_UPDATED
+    now = time.time()
+    if now - _RECENT_TRANSCRIPTS_UPDATED > 60.0 or not _RECENT_TRANSCRIPTS:
+        try:
+            from backend.database.db import get_connection, _return
+            conn = get_connection()
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute("SELECT transcript FROM gd_live_evaluations WHERE evaluated_at >= NOW() - INTERVAL 4 HOUR LIMIT 100")
+            rows = cursor.fetchall()
+            _RECENT_TRANSCRIPTS = [r.get("transcript", "").strip() for r in rows if r.get("transcript", "").strip()]
+            _RECENT_TRANSCRIPTS_UPDATED = now
+            cursor.close()
+            _return(conn)
+        except Exception:
+            pass
+
+    other_transcripts = [t for t in _RECENT_TRANSCRIPTS if t.lower() != text.lower()]
 
     copy_ratio = calculate_copy_ratio(text, other_transcripts)
-    originality_score = 96.0 - (copy_ratio * 100.0)
+    originality_score = 98.0 - (copy_ratio * 100.0)
     boilerplate_patterns = [
-        r"good morning everyone", r"today i am going to speak about",
-        r"artificial intelligence is ai", r"topic of this discussion is",
+        r"\bgood morning (everyone|friends|all|respected)\b",
+        r"\btoday i am going to speak about\b",
+        r"\btopic of this discussion is\b",
+        r"\btwo sides of (a|the) coin\b",
+        r"\badvantages and disadvantages\b",
+        r"\bpros and cons\b",
+        r"\bas we all know\b",
     ]
     boilerplate_count = sum(1 for pat in boilerplate_patterns if re.search(pat, text.lower()))
-    originality_score = max(15.0, originality_score - boilerplate_count * 8.0)
+    originality_score = max(5.0, originality_score - boilerplate_count * 10.0)
 
     has_intro = any(t in text.lower() for t in ["firstly", "to begin", "in my opinion", "i believe", "from my perspective", "my stance"])
-    has_example = any(t in text.lower() for t in ["for example", "for instance", "such as", "to illustrate", "specifically", "case study"])
-    has_reason = any(t in text.lower() for t in ["because", "since", "therefore", "consequently", "as a result", "leads to", "due to"])
-    has_counter = any(t in text.lower() for t in ["however", "although", "on the other hand", "whereas", "in contrast", "conversely"])
-    has_concl = any(t in text.lower() for t in ["in conclusion", "to sum up", "finally", "ultimately", "in summary"])
+    has_example = any(t in text.lower() for t in ["for example", "for instance", "such as", "to illustrate", "specifically", "case study", "consider"])
+    has_reason = any(t in text.lower() for t in ["because", "since", "therefore", "consequently", "as a result", "leads to", "due to", "thus"])
+    has_counter = any(t in text.lower() for t in ["however", "although", "on the other hand", "whereas", "in contrast", "conversely", "nevertheless"])
+    has_concl = any(t in text.lower() for t in ["in conclusion", "to sum up", "finally", "ultimately", "in summary", "to conclude"])
 
-    content_score = 20.0
+    # Strict content quality: start from base 5.0, earn points through explicit structural argumentation
+    content_score = 5.0
     if has_intro:
         content_score += 15.0
     if has_example:
-        content_score += 15.0
-    if has_reason:
         content_score += 20.0
+    if has_reason:
+        content_score += 25.0
     if has_counter:
-        content_score += 15.0
+        content_score += 20.0
     if has_concl:
-        content_score += 10.0
-    length_bonus = min(10.0, (total_words / 15.0))
-    content_quality_score = max(10.0, min(98.0, content_score + length_bonus))
+        content_score += 15.0
+    length_bonus = min(10.0, (total_words / 20.0))
+    content_quality_score = max(5.0, min(98.0, content_score + length_bonus - (boilerplate_count * 5.0)))
 
     domain_dictionary = {
         "education": {"student", "learning", "classroom", "pedagogy", "school", "university", "academic", "knowledge", "teaching", "teacher", "educator"},
@@ -157,7 +170,7 @@ def analyze_content_and_repetition(transcript: str, topic: str = "") -> dict[str
     domain_terms_matched = 0
     if topic_text:
         topic_words_set = set(re.findall(r'\b\w+\b', topic_text.lower()))
-        stop_words = {"the", "is", "at", "which", "on", "a", "an", "and", "or", "in", "of", "to", "for", "with"}
+        stop_words = {"the", "is", "at", "which", "on", "a", "an", "and", "or", "in", "of", "to", "for", "with", "vs", "are", "what"}
         core_topic = topic_words_set - stop_words
         if core_topic:
             overlap_words = core_topic.intersection(set(words))
@@ -167,16 +180,24 @@ def analyze_content_and_repetition(transcript: str, topic: str = "") -> dict[str
             if domain in topic_text.lower():
                 domain_terms_matched += sum(1 for w in words if w in terms)
 
-    topic_understanding_score = 30.0 + (topic_overlap * 40.0) + (min(6, domain_terms_matched) * 5.0)
-    topic_understanding_score = max(10.0, min(98.0, topic_understanding_score))
+    # Strict topic understanding: if zero overlap, maximum score is 15.0
+    if topic_overlap == 0.0 and len(topic_text) > 5:
+        topic_understanding_score = min(15.0, max(5.0, domain_terms_matched * 3.0))
+    else:
+        topic_understanding_score = 10.0 + (topic_overlap * 60.0) + (min(6, domain_terms_matched) * 4.5)
+    topic_understanding_score = max(5.0, min(98.0, topic_understanding_score))
 
-    why_count = len(re.findall(r'\b(because|since|reason|why|explain)\b', text.lower()))
-    how_count = len(re.findall(r'\b(how|by|through|mechanism|process)\b', text.lower()))
-    evidence_count = len(re.findall(r'\b(statistics|percent|%|data|evidence|research|study)\b', text.lower()))
-    solution_count = len(re.findall(r'\b(solve|solution|mitigate|address|resolution|improve|strategy)\b', text.lower()))
+    why_count = len(re.findall(r'\b(because|since|reason|why|explain|causes|leads to)\b', text.lower()))
+    how_count = len(re.findall(r'\b(how|by|through|mechanism|process|strategy)\b', text.lower()))
+    evidence_count = len(re.findall(r'\b(statistics|percent|%|data|evidence|research|study|report)\b', text.lower()))
+    solution_count = len(re.findall(r'\b(solve|solution|mitigate|address|resolution|improve|strategy|policy)\b', text.lower()))
 
-    critical_thinking_score = 20.0 + (why_count * 8.0) + (how_count * 8.0) + (evidence_count * 12.0) + (solution_count * 10.0)
-    critical_thinking_score = max(10.0, min(97.0, critical_thinking_score))
+    # Strict critical thinking: base 5.0, requires causal explanation, empirical proof, and actionable solutions
+    critical_thinking_score = 5.0 + (why_count * 8.0) + (how_count * 8.0) + (evidence_count * 14.0) + (solution_count * 10.0)
+    # If speaker has no topic alignment, cap critical thinking
+    if topic_understanding_score < 30.0:
+        critical_thinking_score = min(critical_thinking_score, 25.0)
+    critical_thinking_score = max(5.0, min(97.0, critical_thinking_score))
 
     relevant_sentences_count = 0
     if sentences and topic_text:
@@ -187,8 +208,8 @@ def analyze_content_and_repetition(transcript: str, topic: str = "") -> dict[str
                 relevant_sentences_count += 1
         topic_relevance_score = (relevant_sentences_count / len(sentences)) * 100.0
     else:
-        topic_relevance_score = 20.0
-    topic_relevance_score = max(10.0, min(100.0, topic_relevance_score))
+        topic_relevance_score = 15.0
+    topic_relevance_score = max(5.0, min(100.0, topic_relevance_score))
 
     strengths = []
     weaknesses = []

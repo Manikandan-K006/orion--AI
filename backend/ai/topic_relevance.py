@@ -1,10 +1,15 @@
-"""Topic relevance and content quality analysis.
+"""Strict and high-efficiency topic relevance and content quality analysis.
 
-Evaluates whether a student's transcript semantically addresses the assigned
-GD topic and provides meaningful arguments, reasoning, examples, or conclusions.
+Evaluates whether a student's speech semantically and rigorously addresses
+the assigned GD topic, presenting structured arguments, concrete evidence,
+and domain-specific reasoning while penalizing off-topic drift and generic boilerplate.
 
-Uses TF-IDF cosine similarity combined with sentence-level alignment,
-domain concept mapping, and argument structure analysis.
+Powered by:
+- sentence-transformers all-MiniLM-L6-v2 with normalized tensor dot products
+- In-memory topic embedding cache for sub-millisecond repeated evaluations
+- Calibrated non-linear semantic scoring curve (zero tolerance for unrelated text)
+- Core topic entity coverage analysis
+- Generic fluff and cliché penalty
 """
 
 import re
@@ -15,21 +20,28 @@ from typing import Any
 logger = logging.getLogger("speaksense.relevance")
 
 _SENTENCE_MODEL = None
+_TOPIC_EMB_CACHE: dict[str, Any] = {}
 
 
 def _get_sentence_model():
-    """Lazy load all-MiniLM-L6-v2 model for dense semantic embedding comparison."""
+    """Lazy load all-MiniLM-L6-v2 model with offline priority for sub-second startup."""
     global _SENTENCE_MODEL
     if _SENTENCE_MODEL is None:
         try:
             from sentence_transformers import SentenceTransformer
-            logger.info("Loading sentence-transformers all-MiniLM-L6-v2 model...")
-            _SENTENCE_MODEL = SentenceTransformer("all-MiniLM-L6-v2")
-            logger.info("Loaded sentence-transformers all-MiniLM-L6-v2 successfully.")
+            # Try offline local files first to prevent HF Hub network timeouts
+            try:
+                _SENTENCE_MODEL = SentenceTransformer("all-MiniLM-L6-v2", local_files_only=True)
+                logger.info("Loaded cached sentence-transformers all-MiniLM-L6-v2.")
+            except Exception:
+                logger.info("Downloading/loading all-MiniLM-L6-v2...")
+                _SENTENCE_MODEL = SentenceTransformer("all-MiniLM-L6-v2")
+                logger.info("Loaded sentence-transformers all-MiniLM-L6-v2 successfully.")
         except Exception as exc:
             logger.warning("sentence-transformers not available (%s). Using TF-IDF fallback.", exc)
             return None
     return _SENTENCE_MODEL
+
 
 STOP_WORDS = frozenset({
     "the", "is", "at", "which", "on", "a", "an", "and", "or", "in", "of", "to",
@@ -75,11 +87,25 @@ _REASONING_PATTERNS = [
     (r'\b(should|must|need to|have to|ought to|important|essential|crucial|vital)\b', "recommendation"),
 ]
 
+# Strict cliché / fluff expressions frequently memorized to fill time
+_BOILERPLATE_PATTERNS = [
+    r'\b(two sides of (a|the) coin)\b',
+    r'\b(advantages and disadvantages)\b',
+    r'\b(pros and cons)\b',
+    r'\b(as we all know)\b',
+    r'\b(good morning (to one and all|everyone|friends|all|respected))\b',
+    r'\b(today (i am going to|our topic is|we are gathered to|we are here to))\b',
+    r'\b(everything has (its)? (good and bad|advantages|pros))\b',
+    r'\b(we should take (proper|necessary) (steps|actions))\b',
+    r'\b(it is a very (important|big|serious) (topic|issue))\b',
+    r'\b(in my humble opinion)\b',
+]
+
 RELEVANCE_THRESHOLDS = {
-    "highly_relevant": 70,
-    "relevant": 50,
-    "partially_relevant": 30,
-    "mostly_off_topic": 10,
+    "highly_relevant": 75,
+    "relevant": 55,
+    "partially_relevant": 35,
+    "mostly_off_topic": 15,
 }
 
 
@@ -136,6 +162,23 @@ def _domain_concept_score(text_words: list[str], topic_text: str) -> float:
     return min(100.0, (matched / max(1, total)) * 100.0)
 
 
+def _get_or_encode_topic(model, topic_text: str):
+    """Cache topic embedding tensor to make subsequent speaker evaluations instant."""
+    key = topic_text.strip().lower()
+    if key in _TOPIC_EMB_CACHE:
+        return _TOPIC_EMB_CACHE[key]
+    try:
+        import torch
+        with torch.inference_mode():
+            emb = model.encode(topic_text, convert_to_tensor=True, normalize_embeddings=True)
+            if len(_TOPIC_EMB_CACHE) > 128:
+                _TOPIC_EMB_CACHE.clear()
+            _TOPIC_EMB_CACHE[key] = emb
+            return emb
+    except Exception:
+        return None
+
+
 def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
     text = transcript.strip()
     topic_text = topic.strip()
@@ -150,6 +193,8 @@ def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
             "reasoning_quality": 0.0,
             "feedback": "No usable speech content detected.",
             "classification": "off_topic",
+            "topic_coverage_percent": 0.0,
+            "missing_key_concepts": [],
         }
 
     if not topic_text:
@@ -162,59 +207,91 @@ def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
             "reasoning_quality": 30.0,
             "feedback": "No topic provided for relevance analysis.",
             "classification": "partially_relevant",
+            "topic_coverage_percent": 50.0,
+            "missing_key_concepts": [],
         }
 
-    # 1. Semantic Embedding Analysis (all-MiniLM-L6-v2)
-    model = _get_sentence_model()
-    if model is not None:
-        try:
-            from sentence_transformers import util
-            topic_emb = model.encode(topic_text, convert_to_tensor=True)
-            text_emb = model.encode(text, convert_to_tensor=True)
-            cos_sim = float(util.cos_sim(topic_emb, text_emb)[0][0])
-            semantic_sim = max(0.0, min(1.0, cos_sim))
-        except Exception as exc:
-            logger.warning("Embedding cosine similarity failed: %s. Using TF-IDF.", exc)
-            semantic_sim = _tfidf_cosine(text, topic_text)
-    else:
-        semantic_sim = _tfidf_cosine(text, topic_text)
-
     sentences = [s.strip() for s in re.split(r'[.!?]+', text) if len(s.strip()) > 5]
-    topic_words = _tokenize(topic_text)
+    topic_tokens = _tokenize(topic_text)
+    speech_tokens = _tokenize(text)
+    all_words = speech_tokens
 
+    # 1. Topic Keyword Coverage & Specificity
+    topic_words_set = set(topic_tokens)
+    speech_words_set = set(speech_tokens)
+    matched_topic_words = topic_words_set.intersection(speech_words_set)
+    missing_key_concepts = list(topic_words_set - speech_words_set)
+
+    if topic_words_set:
+        topic_coverage = (len(matched_topic_words) / len(topic_words_set)) * 100.0
+    else:
+        topic_coverage = 50.0
+
+    # 2. Dense Semantic Embedding Analysis (all-MiniLM-L6-v2)
+    model = _get_sentence_model()
+    raw_sim = 0.0
     relevant_sentences: list[str] = []
     irrelevant_sentences: list[str] = []
 
-    # 2. Sentence-level alignment (dense semantic match if model available, else token overlap)
-    if model is not None and sentences:
+    if model is not None:
         try:
-            from sentence_transformers import util
-            sent_embs = model.encode(sentences, convert_to_tensor=True)
-            sims = util.cos_sim(topic_emb, sent_embs)[0]
-            for s, sim in zip(sentences, sims):
-                if float(sim) >= 0.32:
-                    relevant_sentences.append(s)
-                else:
-                    irrelevant_sentences.append(s)
-        except Exception:
+            import torch
+            with torch.inference_mode():
+                topic_emb = _get_or_encode_topic(model, topic_text)
+                text_emb = model.encode(text, convert_to_tensor=True, normalize_embeddings=True)
+                raw_sim = float(torch.dot(topic_emb.squeeze(), text_emb.squeeze()))
+
+                # Efficient batched sentence alignment in single tensor operation
+                if sentences:
+                    sent_embs = model.encode(sentences, convert_to_tensor=True, normalize_embeddings=True)
+                    sent_sims = torch.mv(sent_embs, topic_emb.squeeze())
+                    for s, sim in zip(sentences, sent_sims.tolist()):
+                        # Strict sentence alignment threshold (0.40)
+                        if sim >= 0.40:
+                            relevant_sentences.append(s)
+                        else:
+                            irrelevant_sentences.append(s)
+        except Exception as exc:
+            logger.warning("Vectorized embedding comparison failed: %s. Using TF-IDF fallback.", exc)
+            raw_sim = _tfidf_cosine(text, topic_text)
             for s in sentences:
                 s_words = set(_tokenize(s))
-                topic_overlap = len(s_words.intersection(set(topic_words)))
-                if topic_overlap >= 2:
+                if len(s_words.intersection(topic_words_set)) >= 2:
                     relevant_sentences.append(s)
                 else:
                     irrelevant_sentences.append(s)
     else:
+        raw_sim = _tfidf_cosine(text, topic_text)
         for s in sentences:
             s_words = set(_tokenize(s))
-            topic_overlap = len(s_words.intersection(set(topic_words)))
-            if topic_overlap >= 2:
+            if len(s_words.intersection(topic_words_set)) >= 2:
                 relevant_sentences.append(s)
             else:
                 irrelevant_sentences.append(s)
 
+    # 3. Strict Calibrated Semantic Scoring Curve
+    # Unrelated texts average ~0.20-0.28 cosine similarity with all-MiniLM-L6-v2.
+    # We calibrate strictly: < 0.28 yields 0.0 score. 0.28-0.76 maps linearly to 0..100.
+    if raw_sim < 0.28:
+        semantic_score = 0.0
+    else:
+        semantic_score = min(100.0, ((raw_sim - 0.28) / 0.48) * 100.0)
+
+    # If the speaker mentioned ZERO core topic entities and has low semantic similarity,
+    # strictly clamp semantic score to near zero.
+    if len(topic_words_set) >= 2 and len(matched_topic_words) == 0:
+        semantic_score = min(semantic_score, 15.0)
+
     sentence_relevance = (len(relevant_sentences) / max(1, len(sentences))) * 100.0
 
+    # 4. Cliché / Boilerplate Detection and Penalty
+    boilerplate_matches = 0
+    for pat in _BOILERPLATE_PATTERNS:
+        boilerplate_matches += len(re.findall(pat, text.lower()))
+    
+    boilerplate_penalty = min(25.0, boilerplate_matches * 6.0)
+
+    # 5. Reasoning Quality (Gated strictly by Topic Relevance)
     reasoning_hits: dict[str, int] = {}
     for pattern, category in _REASONING_PATTERNS:
         count = len(re.findall(pattern, text.lower()))
@@ -223,35 +300,39 @@ def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
 
     reasoning_categories_hit = len(reasoning_hits)
     reasoning_total = sum(reasoning_hits.values())
-    reasoning_quality = min(100.0, (reasoning_categories_hit / 4.0) * 60 + min(40, reasoning_total * 5))
+    raw_reasoning_quality = min(100.0, (reasoning_categories_hit / 4.0) * 60 + min(40, reasoning_total * 5))
 
-    all_words = _tokenize(text)
+    # CRITICAL STRICTNESS: A speaker discussing an off-topic subject cannot earn reasoning points!
+    # Scale reasoning by semantic alignment factor:
+    relevance_scale = min(1.0, max(0.15, semantic_score / 60.0))
+    reasoning_quality = raw_reasoning_quality * relevance_scale
+
+    # 6. Lexical and Domain Evaluation
     unique_ratio = len(set(all_words)) / max(1, len(all_words))
-    vocab_diversity_score = min(100.0, unique_ratio * 130)
-
+    vocab_diversity_score = min(100.0, unique_ratio * 120)
     domain_score = _domain_concept_score(all_words, topic_text)
 
-    # Dense semantic embedding score (0..100)
-    semantic_score = semantic_sim * 100.0
+    # 7. Final Weighted Relevance Score
     relevance_score = (
-        semantic_score * 0.40
+        semantic_score * 0.45
         + sentence_relevance * 0.25
-        + reasoning_quality * 0.15
-        + vocab_diversity_score * 0.10
+        + (topic_coverage * 0.15)
         + domain_score * 0.10
-    )
+        + vocab_diversity_score * 0.05
+    ) - boilerplate_penalty
     relevance_score = max(0.0, min(100.0, relevance_score))
 
     content_quality_score = (
         sentence_relevance * 0.30
         + reasoning_quality * 0.35
-        + vocab_diversity_score * 0.15
+        + (topic_coverage * 0.15)
         + domain_score * 0.20
-    )
+    ) - boilerplate_penalty
     content_quality_score = max(0.0, min(100.0, content_quality_score))
 
     off_topic_percentage = max(0.0, min(100.0, 100.0 - sentence_relevance))
 
+    # Classification with stricter thresholds
     if relevance_score >= RELEVANCE_THRESHOLDS["highly_relevant"]:
         classification = "highly_relevant"
     elif relevance_score >= RELEVANCE_THRESHOLDS["relevant"]:
@@ -265,20 +346,26 @@ def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
 
     parts: list[str] = []
     if classification == "highly_relevant":
-        parts.append("Strong topic alignment with well-structured arguments.")
+        parts.append("Exceptional topic alignment with substantive, well-reasoned arguments.")
     elif classification == "relevant":
-        parts.append("Good topic relevance with supporting arguments.")
+        parts.append("Focused discussion on the topic with clear supporting rationale.")
     elif classification == "partially_relevant":
-        parts.append("Some relevance to the topic but could be more focused.")
+        parts.append("Touches upon the topic but wanders into generalities or tangential points.")
     elif classification == "mostly_off_topic":
         parts.append("Content drifts significantly from the assigned topic.")
     else:
         parts.append("Content is largely unrelated to the assigned topic.")
 
+    if boilerplate_penalty > 0:
+        parts.append("Avoid memorized clichés and generic padding (e.g. 'two sides of a coin'). Speak directly with specific arguments.")
+
+    if missing_key_concepts and len(missing_key_concepts) <= 4:
+        parts.append(f"Missing core subject aspects: {', '.join(missing_key_concepts[:3])}.")
+
     if reasoning_categories_hit < 3:
         missing = [cat for cat in ["reasoning", "examples", "counterpoint", "conclusion"] if cat not in reasoning_hits]
         if missing:
-            parts.append(f"Strengthen with: {', '.join(missing)}.")
+            parts.append(f"Strengthen arguments with: {', '.join(missing)}.")
 
     return {
         "relevance_score": round(relevance_score, 1),
@@ -289,4 +376,6 @@ def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
         "reasoning_quality": round(reasoning_quality, 1),
         "feedback": " ".join(parts),
         "classification": classification,
+        "topic_coverage_percent": round(topic_coverage, 1),
+        "missing_key_concepts": missing_key_concepts[:5],
     }

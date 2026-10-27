@@ -21,19 +21,21 @@ class ScoringWeights:
 
 @dataclass(frozen=True)
 class RelevanceGating:
-    """Score caps when topic relevance is low.
+    """Strict score caps when topic relevance is low.
 
+    A speaker addressing an off-topic subject in a group discussion or interview
+    must not pass.
     relevance_floor -> overall_score_cap:
-        below 20% relevance -> cap at 35
-        below 40% relevance -> cap at 50
-        below 60% relevance -> cap at 65
+        below 30% relevance -> cap overall at 25.0 (Fail - off-topic)
+        below 50% relevance -> cap overall at 45.0 (Below pass mark)
+        below 65% relevance -> cap overall at 60.0 (Marginal)
     """
-    floor_extreme: float = 20.0
-    cap_extreme: float = 35.0
-    floor_low: float = 40.0
-    cap_low: float = 50.0
-    floor_moderate: float = 60.0
-    cap_moderate: float = 65.0
+    floor_extreme: float = 30.0
+    cap_extreme: float = 25.0
+    floor_low: float = 50.0
+    cap_low: float = 45.0
+    floor_moderate: float = 65.0
+    cap_moderate: float = 60.0
 
     def apply(self, overall: float, relevance_score: float) -> float:
         if relevance_score < self.floor_extreme:

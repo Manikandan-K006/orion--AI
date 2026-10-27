@@ -506,7 +506,13 @@ def _evaluate_live_participant(
 ) -> None:
     from backend.ai.evaluation import evaluate_transcript
     import re
-    result = evaluate_transcript(transcript)
+    team = queries.fetch_one(
+        connection,
+        "SELECT topic FROM gd_live_teams WHERE session_code = %s AND team_number = %s",
+        (session_code, team_number),
+    )
+    topic = (team.get("topic") if team else "") or ""
+    result = evaluate_transcript(transcript, topic=topic)
     scores = _compute_scores(result)
     queries.save_live_evaluation(
         connection, session_code, user_id, team_number, transcript,

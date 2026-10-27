@@ -94,3 +94,36 @@ class TestEvaluateTranscript:
     def test_empty_transcript_still_returns(self):
         result = evaluate_transcript("")
         assert result.overall_score >= 0
+
+
+class TestTopicRelevanceStrictness:
+    def test_off_topic_penalized_strictly(self):
+        topic = "Impact of Artificial Intelligence in Healthcare and Clinical Diagnosis"
+        off_topic_speech = "Yesterday the cricket team played exceptionally well, scoring centuries and winning the trophy in the stadium."
+        result = evaluate_transcript(off_topic_speech, topic=topic)
+        # Strict relevance must be very low
+        assert result.topic_relevance_score <= 20.0
+        # Gating must cap overall score at or below 25
+        assert result.overall_score <= 25.0
+        assert "off_topic" in result.relevance_status
+
+    def test_boilerplate_cliche_penalized(self):
+        topic = "Impact of Artificial Intelligence in Healthcare and Clinical Diagnosis"
+        cliche_speech = "Good morning friends. Today our topic is very important. Everything has two sides of a coin and advantages and disadvantages. As we all know, we should take necessary steps."
+        result = evaluate_transcript(cliche_speech, topic=topic)
+        assert result.topic_relevance_score <= 35.0
+        assert "clichés" in result.feedback.lower() or "padding" in result.feedback.lower() or "drifts" in result.feedback.lower()
+
+    def test_on_topic_substantive_scores_high(self):
+        topic = "Impact of Artificial Intelligence in Healthcare and Clinical Diagnosis"
+        on_topic_speech = (
+            "Artificial intelligence is transforming healthcare through automated diagnostic imaging and neural networks. "
+            "For example, deep learning models can detect early-stage diabetic retinopathy and lung nodules faster than conventional radiology. "
+            "However, data privacy and algorithmic bias remain significant ethical challenges. "
+            "In conclusion, integrating AI into hospitals enhances clinical decision-making while requiring strict regulatory oversight."
+        )
+        result = evaluate_transcript(on_topic_speech, topic=topic)
+        assert result.topic_relevance_score >= 70.0
+        assert result.overall_score >= 70.0
+        assert result.relevance_status in ("relevant", "highly_relevant")
+

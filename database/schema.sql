@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS student_profile (
     department VARCHAR(100),
     year VARCHAR(30),
     section VARCHAR(10),
+    gender VARCHAR(10),
+    date_of_birth DATE,
+    spr_no VARCHAR(20),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
