@@ -149,17 +149,98 @@ def _tfidf_cosine(text_a: str, text_b: str) -> float:
     return dot / (norm_a * norm_b)
 
 
-def _domain_concept_score(text_words: list[str], topic_text: str) -> float:
-    matched = 0
-    total = 0
+def _tokens_match(a: str, b: str) -> bool:
+    """Match identical tokens or close morphological variants sharing a 5+ char stem."""
+    if a == b:
+        return True
+    if len(a) >= 5 and len(b) >= 5:
+        prefix = 6 if (len(a) >= 6 and len(b) >= 6) else 5
+        return a[:prefix] == b[:prefix]
+    return False
+
+
+def _matched_domains(topic_text: str) -> list[str]:
+    """Deterministically detect which DOMAIN_CONCEPTS categories apply to the topic."""
+    topic_lower = topic_text.lower()
+    topic_tokens = set(_tokenize(topic_text))
+    matched: list[str] = []
     for domain, concepts in DOMAIN_CONCEPTS.items():
-        if any(kw in topic_text.lower() for kw in [domain] + list(concepts)[:3]):
-            domain_matches = sum(1 for w in text_words if w in concepts)
-            matched += domain_matches
-            total += max(1, len(concepts) // 2)
-    if total == 0:
+        if domain in topic_lower:
+            matched.append(domain)
+            continue
+        for kw in concepts:
+            if " " in kw:
+                if kw in topic_lower:
+                    matched.append(domain)
+                    break
+            elif kw in topic_tokens:
+                matched.append(domain)
+                break
+    return matched
+
+
+def _domain_concept_score(text_words: list[str], topic_text: str, raw_text: str = "") -> float:
+    domains = _matched_domains(topic_text)
+    if not domains:
         return 0.0
-    return min(100.0, (matched / max(1, total)) * 100.0)
+    text_lower = raw_text.lower() if raw_text else " ".join(text_words)
+    matched = 0
+    expected = 0
+    for domain in domains:
+        concepts = DOMAIN_CONCEPTS[domain]
+        single_matches = sum(1 for w in text_words if w in concepts)
+        phrase_matches = sum(1 for c in concepts if " " in c and c in text_lower)
+        matched += single_matches + phrase_matches
+        expected += min(5, max(1, len(concepts) // 4))
+    return min(100.0, (matched / max(1, expected)) * 100.0)
+
+
+def _score_tfidf_fallback(
+    text: str,
+    topic_text: str,
+    sentences: list[str],
+    topic_words_set: set[str],
+    speech_words_set: set[str],
+) -> tuple[float, list[str], list[str]]:
+    """Lexical + domain-aware fallback when sentence-transformers is unavailable."""
+    raw_sim = _tfidf_cosine(text, topic_text)
+
+    domains = _matched_domains(topic_text)
+    domain_single_terms: set[str] = set()
+    for d in domains:
+        for c in DOMAIN_CONCEPTS[d]:
+            if " " not in c:
+                domain_single_terms.add(c)
+
+    stem_hits = sum(
+        1 for tw in topic_words_set if any(_tokens_match(tw, sw) for sw in speech_words_set)
+    )
+    stem_coverage = stem_hits / max(1, len(topic_words_set))
+    domain_hits = len(speech_words_set.intersection(domain_single_terms))
+
+    relevant_sentences: list[str] = []
+    irrelevant_sentences: list[str] = []
+    for s in sentences:
+        s_words = set(_tokenize(s))
+        has_topic_match = any(
+            _tokens_match(tw, sw) for tw in topic_words_set for sw in s_words
+        )
+        has_domain_match = bool(s_words.intersection(domain_single_terms))
+        if has_topic_match or has_domain_match:
+            relevant_sentences.append(s)
+        else:
+            irrelevant_sentences.append(s)
+
+    if raw_sim < 0.05 and stem_hits == 0:
+        semantic_score = 0.0
+    else:
+        tfidf_scaled = min(100.0, (raw_sim / 0.25) * 100.0)
+        semantic_score = min(100.0, 0.55 * tfidf_scaled + 0.45 * (stem_coverage * 100.0))
+
+    if len(topic_words_set) >= 2 and stem_hits == 0 and domain_hits == 0:
+        semantic_score = min(semantic_score, 15.0)
+
+    return semantic_score, relevant_sentences, irrelevant_sentences
 
 
 def _get_or_encode_topic(model, topic_text: str):
@@ -227,9 +308,10 @@ def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
     else:
         topic_coverage = 50.0
 
-    # 2. Dense Semantic Embedding Analysis (all-MiniLM-L6-v2)
+    # 2. Dense Semantic Embedding Analysis (all-MiniLM-L6-v2) with TF-IDF fallback
     model = _get_sentence_model()
     raw_sim = 0.0
+    used_dense_model = False
     relevant_sentences: list[str] = []
     irrelevant_sentences: list[str] = []
 
@@ -251,36 +333,26 @@ def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
                             relevant_sentences.append(s)
                         else:
                             irrelevant_sentences.append(s)
+                used_dense_model = True
         except Exception as exc:
             logger.warning("Vectorized embedding comparison failed: %s. Using TF-IDF fallback.", exc)
-            raw_sim = _tfidf_cosine(text, topic_text)
-            for s in sentences:
-                s_words = set(_tokenize(s))
-                if len(s_words.intersection(topic_words_set)) >= 2:
-                    relevant_sentences.append(s)
-                else:
-                    irrelevant_sentences.append(s)
-    else:
-        raw_sim = _tfidf_cosine(text, topic_text)
-        for s in sentences:
-            s_words = set(_tokenize(s))
-            if len(s_words.intersection(topic_words_set)) >= 2:
-                relevant_sentences.append(s)
-            else:
-                irrelevant_sentences.append(s)
 
-    # 3. Strict Calibrated Semantic Scoring Curve
-    # Unrelated texts average ~0.20-0.28 cosine similarity with all-MiniLM-L6-v2.
-    # We calibrate strictly: < 0.28 yields 0.0 score. 0.28-0.76 maps linearly to 0..100.
-    if raw_sim < 0.28:
-        semantic_score = 0.0
-    else:
-        semantic_score = min(100.0, ((raw_sim - 0.28) / 0.48) * 100.0)
+    # 3. Calibrated Semantic Scoring Curve
+    if used_dense_model:
+        # Unrelated texts average ~0.20-0.28 cosine similarity with all-MiniLM-L6-v2.
+        # We calibrate strictly: < 0.28 yields 0.0 score. 0.28-0.76 maps linearly to 0..100.
+        if raw_sim < 0.28:
+            semantic_score = 0.0
+        else:
+            semantic_score = min(100.0, ((raw_sim - 0.28) / 0.48) * 100.0)
 
-    # If the speaker mentioned ZERO core topic entities and has low semantic similarity,
-    # strictly clamp semantic score to near zero.
-    if len(topic_words_set) >= 2 and len(matched_topic_words) == 0:
-        semantic_score = min(semantic_score, 15.0)
+        # If the speaker mentioned ZERO core topic entities, strictly clamp semantic score.
+        if len(topic_words_set) >= 2 and len(matched_topic_words) == 0:
+            semantic_score = min(semantic_score, 15.0)
+    else:
+        semantic_score, relevant_sentences, irrelevant_sentences = _score_tfidf_fallback(
+            text, topic_text, sentences, topic_words_set, speech_words_set
+        )
 
     sentence_relevance = (len(relevant_sentences) / max(1, len(sentences))) * 100.0
 
@@ -310,7 +382,7 @@ def analyze_topic_relevance(transcript: str, topic: str) -> dict[str, Any]:
     # 6. Lexical and Domain Evaluation
     unique_ratio = len(set(all_words)) / max(1, len(all_words))
     vocab_diversity_score = min(100.0, unique_ratio * 120)
-    domain_score = _domain_concept_score(all_words, topic_text)
+    domain_score = _domain_concept_score(all_words, topic_text, raw_text=text)
 
     # 7. Final Weighted Relevance Score
     relevance_score = (
