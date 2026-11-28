@@ -647,7 +647,12 @@ async def upload_gd_live_audio(
         from backend.ai.evaluation import evaluate_transcript_parallel
         state = manager.get_state(session_code)
         topic_text = getattr(state, "topic", "") or "" if state else ""
-        evaluation = await evaluate_transcript_parallel(transcript, topic=topic_text, on_progress=_progress)
+        evaluation = await evaluate_transcript_parallel(
+            transcript,
+            audio_path=str(file_path),
+            topic=topic_text,
+            on_progress=_progress,
+        )
         await _send_progress("generating_scores")
     except Exception as exc:
         logger.warning("AI evaluation failed for gd-live: %s", exc)

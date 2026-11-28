@@ -5,13 +5,16 @@ from typing import Any
 logger = logging.getLogger("speaksense.grammar")
 
 _LANGUAGE_TOOL = None
+_LANGUAGE_TOOL_FAILED = False
 
 
 def _get_language_tool():
     """Lazy load language_tool_python LanguageTool instance with fallback.
     Tries local Java server first, then free public LanguageTool API, then regex rules.
     """
-    global _LANGUAGE_TOOL
+    global _LANGUAGE_TOOL, _LANGUAGE_TOOL_FAILED
+    if _LANGUAGE_TOOL_FAILED:
+        return None
     if _LANGUAGE_TOOL is None:
         try:
             import language_tool_python
@@ -23,6 +26,7 @@ def _get_language_tool():
                 _LANGUAGE_TOOL = language_tool_python.LanguageTool("en-US", remote_server="https://api.languagetool.org")
                 logger.info("LanguageTool connected via public API.")
         except Exception as exc:
+            _LANGUAGE_TOOL_FAILED = True
             logger.warning("language_tool_python initialization skipped (%s). Using regex grammar rules.", exc)
             return None
     return _LANGUAGE_TOOL

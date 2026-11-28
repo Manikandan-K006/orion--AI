@@ -1,5 +1,7 @@
+from contextlib import asynccontextmanager
 import logging
 import sys
+import threading
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,11 +17,9 @@ logger = logging.getLogger("speaksense")
 
 settings = get_settings()
 
-app = FastAPI(title=settings.app_name, version="1.0.0")
 
-
-@app.on_event("startup")
-def _warm_pool_and_models():
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     try:
         from backend.database.db import get_connection, _return
         conn = get_connection()
@@ -36,8 +36,11 @@ def _warm_pool_and_models():
         except Exception as exc:
             logger.warning("AI model pre-warm skipped: %s", exc)
 
-    import threading
     threading.Thread(target=_prewarm_ai, daemon=True).start()
+    yield
+
+
+app = FastAPI(title=settings.app_name, version="1.0.0", lifespan=lifespan)
 
 
 class IPFilterMiddleware(BaseHTTPMiddleware):

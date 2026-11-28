@@ -4,6 +4,7 @@ import functools
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Coroutine
 
+from backend.ai.audio_metrics import extract_audio_metrics
 from backend.ai.confidence import analyze_confidence
 from backend.ai.content_analyzer import analyze_content_and_repetition
 from backend.ai.delivery import analyze_delivery
@@ -40,6 +41,16 @@ def _estimate_duration_sec(word_count: int, transcript: str) -> float:
     ellipsis_count = len(re.findall(r'\.\.\.', transcript))
     comma_count = transcript.count(',')
     return max(3.0, (word_count * 0.45) + (ellipsis_count * 1.8) + (comma_count * 0.8))
+
+
+def _resolve_audio_context(
+    word_count: int, transcript: str, audio_path: str | None
+) -> tuple[dict | None, float]:
+    """Extract real audio metrics when available, otherwise estimate duration from text."""
+    audio_metrics = extract_audio_metrics(audio_path) if audio_path else None
+    if audio_metrics and audio_metrics.get("duration_sec", 0) > 0:
+        return audio_metrics, float(audio_metrics["duration_sec"])
+    return None, _estimate_duration_sec(word_count, transcript)
 
 
 def _validate_minimum_speech(transcript: str) -> str | None:
@@ -204,7 +215,7 @@ async def evaluate_transcript_parallel(
     """
     # --- Step 1: Validate minimum speech ---
     word_count = _word_count(transcript)
-    speech_duration = _estimate_duration_sec(word_count, transcript)
+    audio_metrics, speech_duration = _resolve_audio_context(word_count, transcript, audio_path)
     speech_status = _validate_minimum_speech(transcript)
 
     if speech_status:
@@ -240,8 +251,8 @@ async def evaluate_transcript_parallel(
     loop = asyncio.get_running_loop()
     modules = [
         (analyze_grammar, (transcript,), {}, "grammar"),
-        (analyze_pronunciation, (transcript, audio_path) if audio_path else (transcript,), {}, "pronunciation"),
-        (analyze_fluency, (transcript,), {}, "fluency"),
+        (analyze_pronunciation, (transcript, audio_path), {"audio_metrics": audio_metrics}, "pronunciation"),
+        (analyze_fluency, (transcript, audio_path), {"audio_metrics": audio_metrics}, "fluency"),
         (analyze_confidence, (transcript,), {}, "confidence"),
         (analyze_vocabulary, (transcript,), {}, "vocabulary"),
         (detect_emotion, (transcript,), {}, "emotion"),
@@ -345,7 +356,7 @@ def evaluate_transcript(
     """Synchronous evaluation wrapper (for non-async callers)."""
     # --- Validate minimum speech ---
     word_count = _word_count(transcript)
-    speech_duration = _estimate_duration_sec(word_count, transcript)
+    audio_metrics, speech_duration = _resolve_audio_context(word_count, transcript, audio_path)
     speech_status = _validate_minimum_speech(transcript)
 
     if speech_status:
@@ -379,8 +390,8 @@ def evaluate_transcript(
 
     # --- Run all modules ---
     grammar = analyze_grammar(transcript)
-    pronunciation = analyze_pronunciation(transcript, audio_path)
-    fluency = analyze_fluency(transcript)
+    pronunciation = analyze_pronunciation(transcript, audio_path, audio_metrics=audio_metrics)
+    fluency = analyze_fluency(transcript, audio_path, audio_metrics=audio_metrics)
     confidence = analyze_confidence(transcript)
     vocabulary = analyze_vocabulary(transcript)
     emotion = detect_emotion(transcript)

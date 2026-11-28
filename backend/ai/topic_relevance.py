@@ -20,12 +20,15 @@ from typing import Any
 logger = logging.getLogger("speaksense.relevance")
 
 _SENTENCE_MODEL = None
+_SENTENCE_MODEL_FAILED = False
 _TOPIC_EMB_CACHE: dict[str, Any] = {}
 
 
 def _get_sentence_model():
     """Lazy load all-MiniLM-L6-v2 model with offline priority for sub-second startup."""
-    global _SENTENCE_MODEL
+    global _SENTENCE_MODEL, _SENTENCE_MODEL_FAILED
+    if _SENTENCE_MODEL_FAILED:
+        return None
     if _SENTENCE_MODEL is None:
         try:
             from sentence_transformers import SentenceTransformer
@@ -38,6 +41,7 @@ def _get_sentence_model():
                 _SENTENCE_MODEL = SentenceTransformer("all-MiniLM-L6-v2")
                 logger.info("Loaded sentence-transformers all-MiniLM-L6-v2 successfully.")
         except Exception as exc:
+            _SENTENCE_MODEL_FAILED = True
             logger.warning("sentence-transformers not available (%s). Using TF-IDF fallback.", exc)
             return None
     return _SENTENCE_MODEL

@@ -127,3 +127,56 @@ class TestTopicRelevanceStrictness:
         assert result.overall_score >= 70.0
         assert result.relevance_status in ("relevant", "highly_relevant")
 
+
+class TestTopicRelevanceFallbackAndAudioMetrics:
+    def test_tfidf_fallback_explicit(self, monkeypatch):
+        from backend.ai import topic_relevance
+
+        monkeypatch.setattr(topic_relevance, "_get_sentence_model", lambda: None)
+        topic = "Artificial Intelligence in Healthcare"
+        on_topic = (
+            "Artificial intelligence improves healthcare through medical imaging and early disease diagnosis. "
+            "For example, clinical algorithms assist doctors in hospitals."
+        )
+        off_topic = "Yesterday the cricket stadium hosted a thrilling match with many spectators."
+
+        on_res = topic_relevance.analyze_topic_relevance(on_topic, topic)
+        off_res = topic_relevance.analyze_topic_relevance(off_topic, topic)
+        assert on_res["relevance_score"] >= 65.0
+        assert off_res["relevance_score"] <= 20.0
+
+    def test_acoustic_wav_metrics_and_evaluation(self, tmp_path):
+        import array
+        import math
+        import wave
+        from backend.ai.audio_metrics import extract_audio_metrics
+
+        sample_rate = 16000
+        # 1.0s active signal + 1.0s silence pause + 1.0s active signal = 3.0s WAV
+        active = [int(12000 * math.sin(2 * math.pi * 440 * i / sample_rate)) for i in range(sample_rate)]
+        silence = [0] * sample_rate
+        pcm = array.array("h", active + silence + active)
+
+        wav_path = tmp_path / "sample.wav"
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm.tobytes())
+
+        metrics = extract_audio_metrics(str(wav_path))
+        assert metrics is not None
+        assert 2.9 <= metrics["duration_sec"] <= 3.1
+        assert metrics["long_pause_count"] >= 1
+        assert 0.5 <= metrics["speech_ratio"] <= 0.8
+
+        result = evaluate_transcript(
+            "Artificial intelligence helps doctors diagnose patients quickly.",
+            audio_path=str(wav_path),
+            topic="Artificial Intelligence in Healthcare",
+        )
+        assert result.speech_duration_sec == 3.0
+        assert result.long_pause_count >= 1
+        assert result.pronunciation_status == "ok"
+
+

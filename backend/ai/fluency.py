@@ -56,7 +56,11 @@ def _count_false_starts(transcript: str) -> int:
     return len(re.findall(r'\b(i|i am|i think|i believe|so|well)\s+[,.]?\s+(i|i am|i think|i believe|so|well)\b', transcript.lower()))
 
 
-def analyze_fluency(transcript: str, audio_path: str | None = None) -> dict[str, Any]:
+def analyze_fluency(
+    transcript: str,
+    audio_path: str | None = None,
+    audio_metrics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     text = transcript.strip()
     if not text:
         return {
@@ -80,13 +84,24 @@ def analyze_fluency(transcript: str, audio_path: str | None = None) -> dict[str,
     filler_count, fillers_found = _detect_fillers(words)
     filler_rate = round((filler_count / max(1, total_words)) * 100, 1)
 
-    pause_features = _estimate_pause_features(text)
-    long_pause_count = pause_features["long_pause_count"]
+    if audio_metrics is None and audio_path:
+        from backend.ai.audio_metrics import extract_audio_metrics
+        audio_metrics = extract_audio_metrics(audio_path)
 
-    ellipsis_count = pause_features["ellipsis_count"]
-    comma_count = text.count(',')
-    speech_speed_wpm = _estimate_wpm(total_words, ellipsis_count, comma_count)
-    speech_speed_wpm = max(30.0, min(200.0, speech_speed_wpm))
+    if audio_metrics and audio_metrics.get("duration_sec", 0) > 0:
+        duration_sec = float(audio_metrics["duration_sec"])
+        long_pause_count = int(audio_metrics.get("long_pause_count", 0))
+        total_pauses = int(audio_metrics.get("total_pause_count", long_pause_count))
+        speech_speed_wpm = round(total_words / max(0.05, duration_sec / 60.0), 1)
+        speech_speed_wpm = max(30.0, min(220.0, speech_speed_wpm))
+    else:
+        pause_features = _estimate_pause_features(text)
+        long_pause_count = pause_features["long_pause_count"]
+        total_pauses = pause_features["total_pauses"]
+        ellipsis_count = pause_features["ellipsis_count"]
+        comma_count = text.count(',')
+        speech_speed_wpm = _estimate_wpm(total_words, ellipsis_count, comma_count)
+        speech_speed_wpm = max(30.0, min(200.0, speech_speed_wpm))
 
     connective_count = sum(1 for w in words if w in CONNECTIVES)
 
@@ -103,7 +118,7 @@ def analyze_fluency(transcript: str, audio_path: str | None = None) -> dict[str,
     fluency_score = 60.0
     fluency_score += speed_factor * 20.0
     fluency_score -= filler_count * 4.0
-    fluency_score -= ellipsis_count * 5.0
+    fluency_score -= long_pause_count * 5.0
     fluency_score -= repeated_word_count * 3.0
     fluency_score -= false_start_count * 4.0
     fluency_score += min(15.0, connective_count * 3.0)
@@ -125,7 +140,7 @@ def analyze_fluency(transcript: str, audio_path: str | None = None) -> dict[str,
         "filler_rate": filler_rate,
         "fillers_found": fillers_found,
         "speech_speed_wpm": speech_speed_wpm,
-        "pauses_count": pause_features["total_pauses"],
+        "pauses_count": total_pauses,
         "long_pause_count": long_pause_count,
         "repeated_word_count": repeated_word_count,
         "false_start_count": false_start_count,
