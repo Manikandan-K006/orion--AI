@@ -39,8 +39,8 @@ class Settings(BaseSettings):
     frontend_url: str = "https://orion-ai-gamma.vercel.app"
     groq_api_key: str = ""
 
-    upload_dir: str = "uploads"
-    report_dir: str = "reports"
+    upload_dir: str = "backend/uploads"
+    report_dir: str = "backend/reports"
 
     allowed_ips: str = ""
     network_restriction_enabled: str = "false"

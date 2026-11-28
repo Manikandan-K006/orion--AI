@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import os
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -23,11 +24,16 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(plain_password: str, password_hash: str) -> bool:
-    salt_hex, key_hex = password_hash.split(":")
-    salt = bytes.fromhex(salt_hex)
-    stored_key = bytes.fromhex(key_hex)
+    if not password_hash or ":" not in password_hash:
+        return False
+    try:
+        salt_hex, key_hex = password_hash.split(":", 1)
+        salt = bytes.fromhex(salt_hex)
+        stored_key = bytes.fromhex(key_hex)
+    except ValueError:
+        return False
     new_key = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt, 100000)
-    return new_key == stored_key
+    return hmac.compare_digest(new_key, stored_key)
 
 
 def create_access_token(data: dict[str, Any]) -> str:

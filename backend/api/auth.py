@@ -13,9 +13,11 @@ router = APIRouter(tags=["Authentication"])
 
 @router.get("/users")
 def list_users(
-    _: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
     connection: MySQLConnection = Depends(get_db),
 ) -> list[dict]:
+    if current_user.get("role") != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admins can list users")
     return queries.list_all_users(connection)
 
 
@@ -25,11 +27,12 @@ def register(payload: RegisterRequest, connection: MySQLConnection = Depends(get
     if existing_user:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email is already registered")
 
-    user_id = queries.create_user(connection, payload.name, payload.email, hash_password(payload.password), payload.role)
-    if payload.role == "student":
-        queries.create_student_profile(connection, user_id, payload.department, payload.year)
+    # Public self-registration always assigns the student role to prevent privilege escalation
+    assigned_role = "student"
+    user_id = queries.create_user(connection, payload.name, payload.email, hash_password(payload.password), assigned_role)
+    queries.create_student_profile(connection, user_id, payload.department, payload.year, payload.section)
 
-    return UserResponse(id=user_id, name=payload.name, email=payload.email, role=payload.role)
+    return UserResponse(id=user_id, name=payload.name, email=payload.email, role=assigned_role)
 
 
 @router.post("/login", response_model=TokenResponse)

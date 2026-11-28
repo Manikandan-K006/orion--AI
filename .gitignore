@@ -16,5 +16,12 @@ backend/reports/*
 backend/venv/
 backend/venv_safe/
 database/data/
+database/data_old/
 database/data_safe/
 mysql_data/
+*.log
+*.bak
+scratch_*
+search_file.py
+search_out.txt
+frontend/tsc_out.txt

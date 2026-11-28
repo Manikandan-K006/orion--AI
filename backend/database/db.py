@@ -63,10 +63,7 @@ def _get_pool() -> "Queue[MySQLConnection]":
     if _pool is None:
         with _pool_lock:
             if _pool is None:
-                q: "Queue[MySQLConnection]" = Queue(maxsize=POOL_SIZE)
-                for _ in range(POOL_SIZE):
-                    q.put(_open())
-                _pool = q
+                _pool = Queue(maxsize=POOL_SIZE)
     return _pool
 
 
@@ -86,11 +83,12 @@ def get_connection() -> MySQLConnection:
             logger.error("Failed to open replacement connection: %s", exc)
             raise
 
-    # Safety wrapper: if caller invokes conn.close(), route to _return(conn)
-    # so connection is returned to pool instead of being destroyed
-    def _pooled_close():
-        _return(conn)
-    conn.close = _pooled_close
+    # Wrap close once per connection instance so conn.close() returns to pool
+    if not getattr(conn, "_pooled_wrapped", False):
+        def _pooled_close(c=conn):
+            _return(c)
+        conn.close = _pooled_close
+        setattr(conn, "_pooled_wrapped", True)
     return conn
 
 
