@@ -1004,7 +1004,9 @@ async def import_students(
         res = await loop.run_in_executor(None, import_students_from_excel, str(file_path))
         return res
     except Exception as e:
-         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to process Excel file: {str(e)}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to process Excel file: {str(e)}")
+    finally:
+        file_path.unlink(missing_ok=True)
 
 
 @router.get("/departments")
@@ -1071,13 +1073,16 @@ def create_student_admin(payload: dict, connection: MySQLConnection = Depends(ge
     if current_user.get("role") != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only admins can manage students")
     
-    email = payload.get("email")
-    name = payload.get("name")
+    email = (payload.get("email") or "").strip()
+    name = (payload.get("name") or "").strip()
     password = payload.get("password") or "Password123"
-    register_number = payload.get("register_number")
+    register_number = (payload.get("register_number") or "").strip()
     department = payload.get("department")
     year = payload.get("year")
     section = payload.get("section")
+
+    if not name or not email or not register_number:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Name, email, and register_number are required")
     
     # Check existing
     existing = queries.get_user_by_email(connection, email)

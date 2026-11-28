@@ -267,6 +267,10 @@ def finish_gd(
     session = queries.get_gd_session(connection, session_code)
     if not session:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    if current_user.get("role") != "admin" and not queries.is_member_of_gd(connection, session_code, current_user["id"]):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to finish this session")
+    if session.get("status") == "completed":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GD session is already completed")
 
     evaluations = queries.get_gd_evaluations(connection, session_code)
     if not evaluations:

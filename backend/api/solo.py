@@ -61,7 +61,7 @@ def submit_solo(
     if session.get("status") == "completed":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Session already completed and evaluated")
 
-    result = evaluate_transcript(transcript)
+    result = evaluate_transcript(transcript, topic=session.get("topic", ""))
 
     overall = result.overall_score
 

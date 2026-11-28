@@ -72,3 +72,103 @@ def test_compute_scores_shared():
     assert scores["overall"] == 79.0
     assert scores["relevance"] == 82.0
     assert scores["quality"] == 80.0
+
+
+def test_pick_score_preserves_zero_and_handles_none():
+    from backend.realtime.gd_ws import _pick_score
+
+    # 0.0 must not be replaced by a non-zero default
+    assert _pick_score({"overall_score": 0.0}, {"overall_score": 50.0}, "overall_score", "overall_score") == 0.0
+    # None in DB falls back to in-memory score
+    assert _pick_score({"originality_score": None}, {"originality_score": 64.5}, "originality_score", "originality_score") == 64.5
+    # Both None falls back to default (0.0)
+    assert _pick_score(None, {}, "overall_score", "overall_score") == 0.0
+
+
+def test_solo_submit_passes_session_topic(monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend.database import queries
+    from backend.database.db import get_db
+    from backend.main import app
+    from backend.security import create_access_token
+
+    captured = {}
+
+    def fake_get_user_by_id(conn, uid):
+        return {"id": uid, "name": "Student", "email": "s@example.com", "role": "student"}
+
+    monkeypatch.setattr(queries, "get_user_by_id", fake_get_user_by_id)
+    monkeypatch.setattr(
+        queries,
+        "get_solo_session",
+        lambda conn, sid: {"id": sid, "user_id": 5, "topic": "Artificial Intelligence in Healthcare", "status": "speaking"},
+    )
+    monkeypatch.setattr(queries, "complete_solo_session", lambda *a, **kw: None)
+    monkeypatch.setattr(queries, "get_progress", lambda conn, uid: None)
+    monkeypatch.setattr(queries, "upsert_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(queries, "get_last_solo_session", lambda conn, uid: None)
+
+    import backend.api.solo as solo_mod
+    real_eval = solo_mod.evaluate_transcript
+
+    def spy_eval(transcript, audio_path=None, topic="", **kwargs):
+        captured["topic"] = topic
+        return real_eval(transcript, audio_path=audio_path, topic=topic)
+
+    monkeypatch.setattr(solo_mod, "evaluate_transcript", spy_eval)
+    app.dependency_overrides[get_db] = lambda: iter([MagicMock()])
+    try:
+        client = TestClient(app)
+        token = create_access_token({"sub": "5", "role": "student"})
+        res = client.post(
+            "/solo/submit",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "session_id": 12,
+                "transcript": "Artificial intelligence assists healthcare diagnosis through clinical imaging and hospitals.",
+            },
+        )
+        assert res.status_code == 200
+        assert captured["topic"] == "Artificial Intelligence in Healthcare"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_finish_gd_requires_member_or_admin_and_prevents_double_finish(monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend.database import queries
+    from backend.database.db import get_db
+    from backend.main import app
+    from backend.security import create_access_token
+
+    monkeypatch.setattr(
+        queries,
+        "get_user_by_id",
+        lambda conn, uid: {"id": uid, "name": "User", "email": "u@example.com", "role": "student"},
+    )
+    monkeypatch.setattr(
+        queries,
+        "get_gd_session",
+        lambda conn, code: {"session_code": code, "status": "speaking"},
+    )
+    monkeypatch.setattr(queries, "is_member_of_gd", lambda conn, code, uid: False)
+
+    app.dependency_overrides[get_db] = lambda: iter([MagicMock()])
+    try:
+        client = TestClient(app)
+        token = create_access_token({"sub": "99", "role": "student"})
+        res = client.post("/gd/sessions/ABC123/finish", headers={"Authorization": f"Bearer {token}"})
+        assert res.status_code == 403
+
+        # Member attempting to finish an already-completed session gets 400
+        monkeypatch.setattr(queries, "is_member_of_gd", lambda conn, code, uid: True)
+        monkeypatch.setattr(
+            queries,
+            "get_gd_session",
+            lambda conn, code: {"session_code": code, "status": "completed"},
+        )
+        res2 = client.post("/gd/sessions/ABC123/finish", headers={"Authorization": f"Bearer {token}"})
+        assert res2.status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+

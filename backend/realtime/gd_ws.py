@@ -263,6 +263,17 @@ def generate_moderator_comment(name: str, transcript: str, topic: str) -> str:
         return f"\U0001f916 AI Moderator: {name} presented a key angle. Can anyone add a real-life example or challenge this point?"
 
 
+def _pick_score(
+    db_eval: dict | None, mem_eval: dict, db_key: str, mem_key: str, default: float = 0.0
+) -> float:
+    """Return numeric score from DB or in-memory evaluation without treating 0.0 as missing."""
+    if db_eval is not None and db_eval.get(db_key) is not None:
+        return float(db_eval[db_key])
+    if mem_eval.get(mem_key) is not None:
+        return float(mem_eval[mem_key])
+    return default
+
+
 async def compile_and_broadcast_final_summary(session_code: str, team_number: int, ts: TeamState) -> None:
     await asyncio.sleep(4)
     key_points = [
@@ -287,17 +298,17 @@ async def compile_and_broadcast_final_summary(session_code: str, team_number: in
         db_eval = team_evals.get(uid)
         mem_eval = ts.evaluations.get(uid, {})
 
-        overall_val = float(db_eval.get("overall_score") if db_eval else mem_eval.get("overall_score") or 78.0)
-        grammar_val = float(db_eval.get("grammar_score") if db_eval else mem_eval.get("grammar_score") or 82.0)
-        fluency_val = float(db_eval.get("fluency_score") if db_eval else mem_eval.get("fluency_score") or 80.0)
-        pronunciation_val = float(db_eval.get("accent_score") if db_eval else mem_eval.get("pronunciation_score") or 80.0)
-        relevance_val = float(db_eval.get("relevance_score") if db_eval else mem_eval.get("topic_relevance_score") or 82.0)
-        vocab_val = float(db_eval.get("content_quality") if db_eval else mem_eval.get("vocabulary_score") or 80.0)
-        confidence_val = float(db_eval.get("confidence_score") if db_eval else mem_eval.get("confidence_score") or 80.0)
-        originality_val = float(db_eval.get("originality_score") if db_eval else mem_eval.get("originality_score") or 80.0)
-        critical_thinking_val = float(db_eval.get("critical_thinking_score") if db_eval else mem_eval.get("critical_thinking_score") or 80.0)
-        topic_understanding_val = float(db_eval.get("topic_understanding_score") if db_eval else mem_eval.get("topic_understanding_score") or 82.0)
-        content_quality_val = float(db_eval.get("content_quality") if db_eval else mem_eval.get("content_quality_score") or 82.0)
+        overall_val = _pick_score(db_eval, mem_eval, "overall_score", "overall_score")
+        grammar_val = _pick_score(db_eval, mem_eval, "grammar_score", "grammar_score")
+        fluency_val = _pick_score(db_eval, mem_eval, "fluency_score", "fluency_score")
+        pronunciation_val = _pick_score(db_eval, mem_eval, "accent_score", "pronunciation_score")
+        relevance_val = _pick_score(db_eval, mem_eval, "relevance_score", "topic_relevance_score")
+        vocab_val = _pick_score(db_eval, mem_eval, "content_quality", "vocabulary_score")
+        confidence_val = _pick_score(db_eval, mem_eval, "confidence_score", "confidence_score")
+        originality_val = _pick_score(db_eval, mem_eval, "originality_score", "originality_score")
+        critical_thinking_val = _pick_score(db_eval, mem_eval, "critical_thinking_score", "critical_thinking_score")
+        topic_understanding_val = _pick_score(db_eval, mem_eval, "topic_understanding_score", "topic_understanding_score")
+        content_quality_val = _pick_score(db_eval, mem_eval, "content_quality", "content_quality_score")
 
         # Derived: communication = average of speech quality scores
         communication_val = round((fluency_val + pronunciation_val + grammar_val) / 3, 1)
@@ -1092,8 +1103,6 @@ async def gd_live_socket(
                         ]
                         transcript = max(candidate_transcripts, key=len).strip()
                         logger.info("[SPEAKER_FINISHED] uid=%s selected transcript len=%d", user_id, len(transcript))
-                        if not transcript or len(transcript) < 5:
-                            transcript = "In my view, this topic is important and we need to evaluate both advantages and challenges carefully."
 
                         ts.transcripts[user_id] = transcript
 
@@ -1104,8 +1113,9 @@ async def gd_live_socket(
                         )
                         # Compute real WPM from actual elapsed time + word count
                         word_count_spoken = len(re.findall(r'\b\w+\b', transcript))
-                        real_wpm = round((word_count_spoken / elapsed_sec) * 60.0, 1) if elapsed_sec > 0 else 0.0
-                        real_wpm = max(40.0, min(240.0, real_wpm if real_wpm > 0 else 125.0))
+                        real_wpm = round((word_count_spoken / elapsed_sec) * 60.0, 1) if (elapsed_sec > 0 and word_count_spoken > 0) else 0.0
+                        if real_wpm > 0:
+                            real_wpm = max(30.0, min(240.0, real_wpm))
                         logger.info("[SPEAKER_FINISHED] uid=%s elapsed=%.1fs words=%d real_wpm=%.1f",
                                      user_id, elapsed_sec, word_count_spoken, real_wpm)
 
@@ -1116,35 +1126,30 @@ async def gd_live_socket(
                         except Exception as exc:
                             logger.error("AI evaluation failed: %s", exc)
                             scores = {
-                                "overall": 78.0, "fluency": 76.0, "grammar": 80.0,
-                                "accent": 78.0, "relevance": 82.0, "quality": 78.0,
-                                "points": 39.0,
-                                "weaknesses": "Elaborate more on points with specific examples",
-                                "tips": "Continue to structure arguments with evidence"
+                                "overall": 0.0, "fluency": 0.0, "grammar": 0.0,
+                                "accent": 0.0, "relevance": 0.0, "quality": 0.0,
+                                "points": 0.0,
+                                "weaknesses": "AI evaluation failed for this turn.",
+                                "tips": "Please check microphone input and try again."
                             }
                             result = None
 
-                        # Ensure valid, well-calibrated scores
-                        raw_overall = float(scores.get("overall", 0.0)) if scores else 0.0
-                        grammar_score = float(result.grammar_score) if result and result.grammar_score > 0 else 82.0
-                        confidence_score = float(result.confidence_score) if result and result.confidence_score > 0 else 80.0
-                        fluency_score = float(result.fluency_score) if result and result.fluency_score > 0 else 78.0
-                        vocabulary_score = float(result.vocabulary_score) if result and result.vocabulary_score > 0 else 80.0
-                        pronunciation_score = float(result.pronunciation_score) if result and result.pronunciation_score > 0 else 82.0
-                        topic_relevance_score = float(result.topic_relevance_score) if result and result.topic_relevance_score > 0 else 84.0
-                        content_quality_score = float(result.content_quality_score) if result and result.content_quality_score > 0 else 82.0
-                        originality_score = float(getattr(result, "originality_score", 0)) if result and getattr(result, "originality_score", 0) > 0 else 80.0
-                        critical_thinking_score = float(getattr(result, "critical_thinking_score", 0)) if result and getattr(result, "critical_thinking_score", 0) > 0 else 80.0
-                        topic_understanding_score = float(getattr(result, "topic_understanding_score", 0)) if result and getattr(result, "topic_understanding_score", 0) > 0 else 82.0
+                        # Preserve genuine AI scores (including 0.0 / relevance-gated caps)
+                        overall_score = float(scores.get("overall", 0.0)) if scores else 0.0
+                        grammar_score = float(result.grammar_score) if result else 0.0
+                        confidence_score = float(result.confidence_score) if result else 0.0
+                        fluency_score = float(result.fluency_score) if result else 0.0
+                        vocabulary_score = float(result.vocabulary_score) if result else 0.0
+                        pronunciation_score = float(result.pronunciation_score) if result else 0.0
+                        topic_relevance_score = float(result.topic_relevance_score) if result else 0.0
+                        content_quality_score = float(result.content_quality_score) if result else 0.0
+                        originality_score = float(getattr(result, "originality_score", 0.0)) if result else 0.0
+                        critical_thinking_score = float(getattr(result, "critical_thinking_score", 0.0)) if result else 0.0
+                        topic_understanding_score = float(getattr(result, "topic_understanding_score", 0.0)) if result else 0.0
 
-                        if raw_overall < 30.0:
-                            overall_score = round((grammar_score + fluency_score + confidence_score + topic_relevance_score + content_quality_score) / 5.0, 1)
-                        else:
-                            overall_score = raw_overall
-
-                        strengths_list = result.strengths if result and result.strengths else ["Clear vocal articulation", "Structured presentation of points"]
-                        weaknesses_list = result.weaknesses if result and result.weaknesses else ["Elaborate further with real-world examples", "Maintain steady speaking cadence"]
-                        recs_list = result.recommendations if result and result.recommendations else ["Support key arguments with case studies and statistics"]
+                        strengths_list = result.strengths if result and result.strengths else []
+                        weaknesses_list = result.weaknesses if result and result.weaknesses else ["Provide relevant, substantive arguments on the topic."]
+                        recs_list = result.recommendations if result and result.recommendations else ["Support key arguments with specific examples."]
 
                         eval_data = {
                             "overall_score": overall_score,
